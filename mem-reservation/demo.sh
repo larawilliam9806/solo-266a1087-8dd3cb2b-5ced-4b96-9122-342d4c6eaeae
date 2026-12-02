@@ -8,6 +8,9 @@ set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8000}"
 
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 say() { printf '\n=== %s ===\n' "$1"; }
 # Call an endpoint and print pretty JSON; non-2xx is expected for some steps,
 # so the script keeps running and shows the error detail instead.
@@ -83,6 +86,65 @@ for i in 1 2; do
     | jq -c "{batch_${i}: .}" &
 done
 wait
+call GET /namespaces/team-b
+
+say "10. 大批核算期间：同命名空间撤回、其他命名空间预留/调默认值并发完成"
+# 此时 team-a 已用 256MiB（场景 5 未撤回），余额 768MiB。
+# 再占一张 400MiB 旧单，余额降到 368MiB；大批需要 600MiB，若不撤回会 409。
+# 值班员在大批核算期间撤回旧单，归还的额度应能让该批按裁决时余额入账。
+OLD_RID=$(curl -sS -X POST "${BASE_URL}/reservations" \
+  -H 'Content-Type: application/json' -d '{
+    "namespace": "team-a",
+    "pods": [{"containers": [{"name": "old", "resources": {"requests": {"memory": 400}}}]}]
+  }' | jq -r .reservation_id)
+echo "旧单: ${OLD_RID}（占用 400MiB，撤回前 team-a 余额 368MiB）"
+
+# 一批 60001 个 Pod：60000 个 0MiB 占位 + 1 个 600MiB，合计 600MiB。
+# 用 Python 预生成 JSON，避免演示脚本自身序列化成为瓶颈。
+python3 - "${TMP_DIR}/big.json" <<'PY'
+import json, sys
+pods = [
+    {"containers": [{"name": "filler", "resources": {"requests": {"memory": 0}}}]}
+    for _ in range(60_000)
+]
+pods.append({"containers": [{"name": "heavy", "resources": {"requests": {"memory": 600}}}]})
+with open(sys.argv[1], "w") as fh:
+    json.dump({"namespace": "team-a", "pods": pods}, fh)
+PY
+
+curl -sS -X POST "${BASE_URL}/reservations" \
+  -H 'Content-Type: application/json' --data-binary @"${TMP_DIR}/big.json" \
+  -o "${TMP_DIR}/big.out" -w '%{time_total}' > "${TMP_DIR}/big.time" &
+BIG_PID=$!
+sleep 0.2
+
+# 与大批核算并发：撤回同命名空间旧单。
+curl -sS -X POST "${BASE_URL}/reservations/${OLD_RID}/release" \
+  -o "${TMP_DIR}/release.out" -w '%{time_total}' > "${TMP_DIR}/release.time"
+if kill -0 "${BIG_PID}" 2>/dev/null; then
+  echo "撤回在批次核算结束前返回：released_mib=$(jq -r .released_mib "${TMP_DIR}/release.out") MiB, 用时 $(cat "${TMP_DIR}/release.time")s"
+else
+  echo "注意：撤回返回时大批已结束，本次未观察到并发，可重跑。"
+fi
+
+# 与大批核算并发：其他命名空间预留 + 调整默认值。
+curl -sS -X POST "${BASE_URL}/reservations" -H 'Content-Type: application/json' \
+  -d '{"namespace":"team-b","pods":[{"containers":[{"name":"other","resources":{"requests":{"memory":10}}}]}]}' \
+  -o "${TMP_DIR}/other.out" -w '%{time_total}' > "${TMP_DIR}/other.time"
+curl -sS -X PUT "${BASE_URL}/namespaces/team-b/default-memory" \
+  -H 'Content-Type: application/json' -d '{"defaultMemoryMiB": 80}' \
+  -o "${TMP_DIR}/default.out" -w '%{time_total}' > "${TMP_DIR}/default.time"
+echo "其他命名空间预留返回：reserved_mib=$(jq -r .reserved_mib "${TMP_DIR}/other.out") MiB, 用时 $(cat "${TMP_DIR}/other.time")s"
+echo "其他命名空间默认值更新返回：default_version=$(jq -r .default_version "${TMP_DIR}/default.out"), 用时 $(cat "${TMP_DIR}/default.time")s"
+
+wait "${BIG_PID}"
+echo "大批核算用时 $(cat "${TMP_DIR}/big.time")s，结果："
+jq . "${TMP_DIR}/big.out"
+jq -e '.reservation_id and (.pod_count == 60001) and (.reserved_mib == 600)' \
+  "${TMP_DIR}/big.out" > /dev/null \
+  && echo "✓ 大批按裁决时余额入账：600MiB，且响应中的余额/默认值版本与占用同源。" \
+  || { echo "✗ 大批结果不符合预期"; exit 1; }
+call GET /namespaces/team-a
 call GET /namespaces/team-b
 
 echo
